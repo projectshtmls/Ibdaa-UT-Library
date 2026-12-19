@@ -228,7 +228,6 @@ async def show(u, text, rows):
 def home_rows(admin):
     r = [[B("📚 تصفح المواد", callback_data="sl:0")],
          [B("🔍 البحث عن مادة", callback_data="search")],
-         [B("🆕 أحدث الإضافات", callback_data="latest")],
          [B("ℹ️ طريقة الاستخدام", callback_data="how")],
          [B("🆘 الدعم والمساعدة", callback_data="support")]]
     if admin: r.append([B("🛠 لوحة الإدارة", callback_data="adm")])
@@ -538,7 +537,9 @@ async def route(u, c):
     if k == "sl": return await subjects_screen(u, int(a[1]))
     if k == "s": return await sections_screen(u, a[1])
     if k == "c": return await files_screen(u, a[1], int(a[2]))
-    if k == "latest": return await latest_screen(u)
+    if k == "latest":
+        if not admin: return                     # الميزة مخفية عن الطلاب (أزرار قديمة)؛ تبقى للمشرف
+        return await latest_screen(u)
     if k == "search":
         return await show(u, "🔍 اكتب اسم المادة أو رمزها وأرسله:", [HOME])
     if k == "how":

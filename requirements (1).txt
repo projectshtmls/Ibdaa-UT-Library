@@ -1,3 +1,0 @@
-python-telegram-bot>=22.8,<23
-supabase>=2.34,<3
-python-dotenv>=1.0,<2

@@ -41,14 +41,15 @@ SUPPORT = os.environ.get("SUPPORT_USERNAME", "")
 db = create_client(need("SUPABASE_URL"), need("SUPABASE_SERVICE_KEY"))
 
 PAGE = 8
-TBL = {"sub": "subjects", "sec": "sections", "fil": "files"}
+TBL = {"sub": "subjects", "sec": "sections", "fil": "files", "cat": "categories"}
 PARENT = {"sec": "subject_id", "fil": "section_id"}
 DEFAULTS = ["📄 الملخصات", "📝 التسريبات", "📘 الكتاب", "📋 نماذج الاختبارات"]
 # رابط منشور تيليجرام: t.me/قناة/رقم أو t.me/c/معرف/رقم
 URL = re.compile(r"^https://(t\.me|telegram\.me)/(c/\d+|[A-Za-z0-9_]{4,})/\d+(/\d+)?(\?\S*)?$")
 ADMIN_ACTIONS = {"adm", "addsub", "asl", "addsec", "secs", "files", "addfile", "stats",
                  "pk", "pq", "as", "af", "ag", "ps", "pf", "pg", "m", "e", "tg", "mv",
-                 "dl", "dly", "ok", "skip"}
+                 "dl", "dly", "ok", "skip",
+                 "cats", "addcat", "cs", "mc", "mk", "fc", "asa"}
 PICK_TITLES = {"as": "اختر المادة لإضافة قسم:", "ps": "اختر المادة:",
                "af": "اختر المادة:", "pf": "اختر المادة:"}
 HOME = [B("🏠 الرئيسية", callback_data="home")]
@@ -136,6 +137,10 @@ class NotFound(Exception):
     """العنصر المطلوب لم يعد موجوداً في قاعدة البيانات."""
 
 
+class CatNotEmpty(Exception):
+    """التصنيف يحتوي على مقررات ولا يمكن حذفه قبل نقلها."""
+
+
 def toggle(t, i):
     r = get(t, i)
     if not r: raise NotFound()
@@ -146,7 +151,8 @@ def toggle(t, i):
 def move(t, i, d):
     r = get(t, i)
     if not r: raise NotFound()
-    ids = [s["id"] for s in lst(t, r[PARENT[t]] if t in PARENT else None, True)]
+    items = lst_subs(r.get("category_id"), True) if t == "sub" else lst(t, r[PARENT[t]] if t in PARENT else None, True)
+    ids = [s["id"] for s in items]
     j = ids.index(int(i)); n = j - 1 if d == "u" else j + 1
     if 0 <= n < len(ids):
         ids[j], ids[n] = ids[n], ids[j]
@@ -157,16 +163,79 @@ def move(t, i, d):
 def delete_row(t, i):
     r = get(t, i)
     if not r: raise NotFound()
+    if t == "cat" and cat_subject_count(r["id"]): raise CatNotEmpty()
     res = db.table(TBL[t]).delete().eq("id", r["id"]).execute()   # العناصر التابعة تُحذف عبر ON DELETE CASCADE
     if not res.data: raise RuntimeError("لم يتم حذف أي صف")
     return r
 
 
+# ----- التصنيفات -----
+def lst_subs(cat=None, admin=False):
+    """مقررات تصنيف معيّن؛ cat=None تعني المقررات غير المصنفة."""
+    q = db.table("subjects").select("*")
+    q = q.is_("category_id", "null") if cat is None else q.eq("category_id", int(cat))
+    if not admin:
+        q = q.eq("hidden", False)
+    return q.order("sort_order").order("id").execute().data
+
+
+def cat_counts(admin=False):
+    """عدد المقررات لكل تصنيف (المفتاح 0 = غير مصنف)."""
+    q = db.table("subjects").select("category_id")
+    if not admin:
+        q = q.eq("hidden", False)
+    out = {}
+    for r in q.execute().data:
+        k = r.get("category_id") or 0
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
+def cat_subject_count(cid):
+    return db.table("subjects").select("id", count="exact").eq("category_id", int(cid)).limit(1).execute().count
+
+
+def cat_name_exists(name, exclude=None):
+    q = db.table("categories").select("id").eq("name", name)
+    if exclude: q = q.neq("id", int(exclude))
+    return bool(q.limit(1).execute().data)
+
+
+def code_exists(code, exclude=None):
+    q = db.table("subjects").select("id").eq("code", code)
+    if exclude: q = q.neq("id", int(exclude))
+    return bool(q.limit(1).execute().data)
+
+
+def sub_ok(s):
+    """هل المقرر ظاهر للطالب؟ (غير مخفي وتصنيفه غير مخفي)."""
+    if not s or s["hidden"]: return False
+    if s.get("category_id"):
+        c = get("cat", s["category_id"])
+        if c and c["hidden"]: return False
+    return True
+
+
+def set_category(sid, cid):
+    s = get("sub", sid)
+    if not s: raise NotFound()
+    cid = int(cid) or None
+    if cid and not get("cat", cid): raise NotFound()
+    order = max([x["sort_order"] or 0 for x in lst_subs(cid, True)], default=0) + 1
+    res = db.table("subjects").update({"category_id": cid, "sort_order": order}).eq("id", s["id"]).execute()
+    if not res.data: raise NotFound()
+
+
 def save_flow(f):
     k = f["kind"]
-    if k == "addsub":
-        r = db.table("subjects").insert({"name": f["name"], "code": f.get("code") or None,
-                                         "sort_order": next_order("sub")}).execute().data[0]
+    if k == "addcat":
+        db.table("categories").insert({"name": f["name"], "sort_order": next_order("cat")}).execute()
+    elif k == "addsub":
+        row = {"name": f["name"], "code": f.get("code") or None, "sort_order": next_order("sub")}
+        if f.get("cat"):
+            if not get("cat", f["cat"]): raise NotFound()
+            row["category_id"] = f["cat"]
+        r = db.table("subjects").insert(row).execute().data[0]
         try:
             db.table("sections").insert([{"subject_id": r["id"], "name": n, "sort_order": j}
                                          for j, n in enumerate(DEFAULTS, 1)]).execute()
@@ -226,7 +295,7 @@ async def show(u, text, rows):
 
 # ================= واجهة الطالب =================
 def home_rows(admin):
-    r = [[B("📚 تصفح المواد", callback_data="sl:0")],
+    r = [[B("📚 تصفح المقررات", callback_data="sl:0")],
          [B("🔍 البحث عن مادة", callback_data="search")],
          [B("ℹ️ طريقة الاستخدام", callback_data="how")],
          [B("🆘 الدعم والمساعدة", callback_data="support")]]
@@ -243,30 +312,63 @@ async def subjects_screen(u, page=0):
     await show(u, "📚 اختر المادة:", rows + [[B("🔍 بحث", callback_data="search")], HOME])
 
 
+async def categories_screen(u, page=0):
+    cats = await run(lst, "cat")
+    counts = await run(cat_counts)
+    if not cats and not counts.get(0):
+        return await show(u, "لا توجد تصنيفات مضافة حالياً.", [HOME])
+    chunk, nav = paginate(cats, page, "sl")
+    rows = [[B(f"{c['name']} ({counts.get(c['id'], 0)})", callback_data=f"ct:{c['id']}:0")] for c in chunk]
+    if counts.get(0):
+        rows.append([B(f"📦 مقررات غير مصنفة ({counts[0]})", callback_data="ct:0:0")])
+    await show(u, "📚 تصفح المقررات\nاختر التصنيف:", rows + nav + [[B("🔍 بحث", callback_data="search")], HOME])
+
+
+async def category_subjects_screen(u, cid, page=0):
+    back = [B("🔙 التصنيفات", callback_data="sl:0")]
+    if cid:
+        c = await run(get, "cat", cid)
+        if not c or c["hidden"]:
+            return await show(u, "التصنيف غير متاح.", [back, HOME])
+        title = c["name"]
+    else:
+        title = "مقررات غير مصنفة"
+    items = await run(lst_subs, cid or None)
+    if not items:
+        return await show(u, f"🗂 {title}\n\nلا توجد مقررات في هذا التصنيف حتى الآن.", [back, HOME])
+    chunk, nav = paginate(items, page, f"ct:{cid}")
+    rows = [[B(label(x), callback_data=f"s:{x['id']}")] for x in chunk] + nav
+    await show(u, f"🗂 {title}\nاختر المقرر:", rows + [[B("🔍 بحث", callback_data="search")], back, HOME])
+
+
 async def sections_screen(u, sid):
     s = await run(get, "sub", sid)
-    if not s or s["hidden"]:
+    if not s or not await run(sub_ok, s):
         return await show(u, "المادة غير متاحة.", [[B("🔙 رجوع", callback_data="sl:0")], HOME])
+    crumbs = [B("🔙 المقررات", callback_data=f"ct:{s.get('category_id') or 0}:0"),
+              B("🗂 التصنيفات", callback_data="sl:0")]
     secs = await run(lst, "sec", sid)
     if not secs:
-        return await show(u, "لا توجد أقسام لهذه المادة بعد.", [[B("🔙 رجوع", callback_data="sl:0")], HOME])
+        return await show(u, "لا توجد أقسام لهذه المادة بعد.", [crumbs, HOME])
     counts = await run(section_counts, [x["id"] for x in secs])
     rows = [[B(f"{x['name']} ({counts.get(x['id'], 0)})", callback_data=f"c:{x['id']}:0")] for x in secs]
-    await show(u, f"📘 {label(s)}\nاختر القسم:", rows + [[B("🔙 رجوع", callback_data="sl:0")], HOME])
+    await show(u, f"📘 {label(s)}\nاختر القسم:", rows + [crumbs, HOME])
 
 
 async def files_screen(u, cid, page=0):
     sec = await run(get, "sec", cid)
     sub = await run(get, "sub", sec["subject_id"]) if sec else None
-    if not sec or sec["hidden"] or not sub or sub["hidden"]:
+    if not sec or sec["hidden"] or not sub or not await run(sub_ok, sub):
         return await show(u, "القسم غير متاح.", [HOME])
-    back = [B("🔙 رجوع", callback_data=f"s:{sub['id']}")]
+    back = [B("🔙 رجوع للأقسام", callback_data=f"s:{sub['id']}")]
+    crumbs = [B("📚 المقررات", callback_data=f"ct:{sub.get('category_id') or 0}:0"),
+              B("🗂 التصنيفات", callback_data="sl:0")]
     files = await run(lst, "fil", cid)
     head = f"{sub['name']} › {sec['name']}"
     if not files:
-        return await show(u, f"{head}\n\nلا توجد ملفات في هذا القسم حتى الآن.", [back, HOME])
+        return await show(u, f"{head}\n\nلا توجد ملفات في هذا القسم حتى الآن.", [back, crumbs, HOME])
     chunk, nav = paginate(files, page, f"c:{cid}")
-    rows = [[B(f["name"], url=f["url"])] for f in chunk] + nav + [back, HOME]
+    rows = [[B(f["name"], url=f["url"])] for f in chunk] + nav + [back, crumbs, HOME]
     await show(u, f"{head}\nاضغط على الملف لفتح المنشور:", rows)
 
 
@@ -288,17 +390,25 @@ async def latest_screen(u):
 async def do_search(u, text):
     q = norm(text)
     subs = await run(lst, "sub")
+    cmap = {c["id"]: c for c in await run(lst, "cat", None, True)}
+    subs = [s for s in subs if not (s.get("category_id") and cmap.get(s["category_id"], {}).get("hidden"))]
     res = [s for s in subs if q and (q in norm(s["name"]) or q in norm(s.get("code")))]
     again = [B("🔍 بحث جديد", callback_data="search")]
     if not res:
         return await show(u, "لم يتم العثور على نتائج. جرّب كلمة أخرى.", [again, HOME])
+    lines = []
+    for s in res[:10]:
+        c = cmap.get(s.get("category_id"))
+        lines.append(f"• {s['name']}" + (f" — الرمز: {s['code']}" if s.get("code") else "")
+                     + f"\n   🗂 التصنيف: {c['name'] if c else 'غير مصنف'}")
     rows = [[B(label(s), callback_data=f"s:{s['id']}")] for s in res[:10]]
-    await show(u, "🔍 نتائج البحث:", rows + [again, HOME])
+    await show(u, "🔍 نتائج البحث:\n\n" + "\n".join(lines), rows + [again, HOME])
 
 
 # ================= واجهة المشرف =================
 async def admin_panel(u):
     await show(u, "🛠 لوحة الإدارة", [
+        [B("🗂 إدارة التصنيفات", callback_data="cats:0")],
         [B("➕ إضافة مادة", callback_data="addsub"), B("📚 إدارة المواد", callback_data="asl:0")],
         [B("➕ إضافة قسم", callback_data="addsec"), B("📂 إدارة الأقسام", callback_data="secs")],
         [B("➕ إضافة ملف أو رابط", callback_data="addfile"), B("🗂️ إدارة الملفات", callback_data="files")],
@@ -326,7 +436,8 @@ async def pick_section(u, sid, prefix, page=0):
 
 
 def back_cb(t, r):
-    if t == "sub": return "asl:0"
+    if t == "cat": return "cats:0"
+    if t == "sub": return f"cs:{r.get('category_id') or 0}:0"
     if t == "sec": return f"ps:{r['subject_id']}:0"
     return f"pg:{r['section_id']}:0"
 
@@ -337,10 +448,18 @@ async def manage(u, t, i):
         return await show(u, "العنصر غير موجود.", [BACK_ADM])
     info = r["name"]
     if t == "sub" and r.get("code"): info += f"\nالرمز: {r['code']}"
+    if t == "sub":
+        c = await run(get, "cat", r["category_id"]) if r.get("category_id") else None
+        info += "\nالتصنيف: " + (c["name"] if c else "غير مصنف")
+    if t == "cat":
+        n = await run(cat_subject_count, r["id"])
+        info += f"\nعدد المقررات: {n}"
     if t == "fil": info += f"\nالرابط: {r['url']}"
     info += "\nالحالة: " + ("🙈 مخفي" if r["hidden"] else "👁 ظاهر")
     rows = [[B("✏️ تعديل الاسم", callback_data=f"e:{t}:{i}:name")]]
     if t == "sub": rows.append([B("✏️ تعديل الرمز", callback_data=f"e:{t}:{i}:code")])
+    if t == "sub": rows.append([B("🗂 تغيير التصنيف", callback_data=f"mc:{i}")])
+    if t == "cat": rows.append([B("📚 مقررات التصنيف", callback_data=f"cs:{i}:0")])
     if t == "fil": rows.append([B("✏️ تعديل الرابط", callback_data=f"e:{t}:{i}:url")])
     if t == "sec": rows.append([B("🗂️ ملفات القسم", callback_data=f"pg:{i}:0")])
     rows += [[B("👁 إظهار" if r["hidden"] else "🙈 إخفاء", callback_data=f"tg:{t}:{i}")],
@@ -353,7 +472,13 @@ async def manage(u, t, i):
 async def preview(u, f):
     k = f["kind"]
     if k == "addsub":
-        txt = f"📋 معاينة المادة:\nالاسم: {f['name']}\nالرمز: {f.get('code') or '—'}"
+        cn = "غير مصنف"
+        if f.get("cat"):
+            c = await run(get, "cat", f["cat"])
+            if c: cn = c["name"]
+        txt = f"📋 معاينة المادة:\nالاسم: {f['name']}\nالرمز: {f.get('code') or '—'}\nالتصنيف: {cn}"
+    elif k == "addcat":
+        txt = f"📋 معاينة التصنيف:\nالاسم: {f['name']}"
     elif k == "addsec":
         txt = f"📋 معاينة القسم:\nالاسم: {f['name']}"
     elif k == "addfile":
@@ -364,6 +489,28 @@ async def preview(u, f):
         txt = f"📋 القيمة الجديدة:\n{f['value']}"
     await show(u, txt + "\n\nهل تريد الحفظ؟",
                [[B("✅ تأكيد", callback_data="ok"), B("❌ إلغاء", callback_data="adm")]])
+
+
+async def ask_cat(u, f):
+    cats = await run(lst, "cat", None, True)
+    rows = [[B(("🙈 " if x["hidden"] else "") + x["name"], callback_data=f"fc:{x['id']}")] for x in cats]
+    rows.append([B("📦 بدون تصنيف", callback_data="fc:0")])
+    await show(u, "🗂 اختر تصنيف المقرر:", rows + [CANCEL])
+
+
+async def after_code(u, f):
+    if f.get("precat"):                          # أُضيف المقرر من داخل تصنيف محدد
+        f["step"] = "confirm"
+        return await preview(u, f)
+    f["step"] = "cat"
+    await ask_cat(u, f)
+
+
+async def cat_not_empty(u, cid):
+    n = await run(cat_subject_count, cid)
+    await show(u, f"⚠️ لا يمكن حذف التصنيف لأنه يحتوي على {n} مقرر.\nانقل المقررات إلى تصنيف آخر أولاً ثم أعد المحاولة.",
+               [[B("📚 عرض مقررات التصنيف", callback_data=f"cs:{cid}:0")],
+                [B("🔙 رجوع", callback_data=f"m:cat:{cid}")]])
 
 
 async def confirm(u, c):
@@ -378,6 +525,10 @@ async def confirm(u, c):
         return await show(u, "⚠️ العنصر المطلوب لم يعد موجوداً (ربما حُذف). لم يتم الحفظ.", [BACK_ADM])
     except Exception as e:
         log.exception("save failed")
+        dup = "23505" in str(e) or "duplicate" in str(e).lower()
+        if dup and (f["kind"] == "addcat" or (f["kind"] == "edit" and f.get("t") == "cat")):
+            f["step"] = "name" if f["kind"] == "addcat" else "value"
+            return await show(u, "⚠️ يوجد تصنيف بهذا الاسم مسبقاً. أرسل اسماً آخر:", [CANCEL])
         if "23505" in str(e) or "duplicate" in str(e).lower():
             f["step"] = "url" if f["kind"] == "addfile" else "value"
             return await show(u, "⚠️ هذا الرابط مضاف مسبقاً في هذا القسم. أرسل رابطاً آخر:", [CANCEL])
@@ -471,12 +622,20 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 async def flow_step(u, f, t):
     k, s = f["kind"], f["step"]
-    if s in ("confirm", "saving"): return
+    if s in ("confirm", "saving", "cat"): return
     if k == "addsub" and s == "name":
         f.update(name=t, step="code")
         return await show(u, "أرسل رمز المادة (اختياري):", [[B("⏭ تخطي", callback_data="skip")], CANCEL])
     if k == "addsub" and s == "code":
-        f.update(code=t, step="confirm")
+        if await run(code_exists, t):
+            return await show(u, "⚠️ رمز المقرر مستخدم مسبقاً لمقرر آخر. أرسل رمزاً آخر أو تخطَّ:",
+                              [[B("⏭ تخطي", callback_data="skip")], CANCEL])
+        f["code"] = t
+        return await after_code(u, f)
+    elif k == "addcat":
+        if await run(cat_name_exists, t):
+            return await show(u, "⚠️ يوجد تصنيف بهذا الاسم مسبقاً. أرسل اسماً آخر:", [CANCEL])
+        f.update(name=t, step="confirm")
     elif k == "addsec" and s == "name":
         f.update(name=t, step="confirm")
     elif k == "addfile" and s == "name":
@@ -495,6 +654,10 @@ async def flow_step(u, f, t):
             r = await run(get, "fil", f["id"])
             if r and await run(url_exists, r["section_id"], t, f["id"]):
                 return await show(u, "⚠️ الرابط مضاف مسبقاً في هذا القسم. أرسل رابطاً آخر:", [CANCEL])
+        if f["t"] == "cat" and f["field"] == "name" and await run(cat_name_exists, t, f["id"]):
+            return await show(u, "⚠️ يوجد تصنيف بهذا الاسم مسبقاً. أرسل اسماً آخر:", [CANCEL])
+        if f["t"] == "sub" and f["field"] == "code" and t != "-" and await run(code_exists, t, f["id"]):
+            return await show(u, "⚠️ رمز المقرر مستخدم مسبقاً لمقرر آخر. أرسل رمزاً آخر:", [CANCEL])
         f.update(value=t, step="confirm")
     await preview(u, f)
 
@@ -534,7 +697,8 @@ async def route(u, c):
     # ----- الطالب -----
     if k == "home":
         ud.clear(); return await show(u, WELCOME, home_rows(admin))
-    if k == "sl": return await subjects_screen(u, int(a[1]))
+    if k == "sl": return await categories_screen(u, int(a[1]))
+    if k == "ct": return await category_subjects_screen(u, int(a[1]), int(a[2]))
     if k == "s": return await sections_screen(u, a[1])
     if k == "c": return await files_screen(u, a[1], int(a[2]))
     if k == "latest":
@@ -552,17 +716,72 @@ async def route(u, c):
     if k == "adm":
         ud.pop("flow", None); return await admin_panel(u)
     if k == "addsub":
-        ud["flow"] = {"kind": "addsub", "step": "name"}
+        f = {"kind": "addsub", "step": "name"}
+        if len(a) > 1:                           # إضافة مقرر من داخل تصنيف محدد
+            f["cat"] = int(a[1]) or None
+            f["precat"] = True
+            if f["cat"] and not await run(get, "cat", f["cat"]): raise NotFound()
+        ud["flow"] = f
         return await show(u, "أرسل اسم المادة:", [CANCEL])
     if k == "skip":
         f = ud.get("flow")
         if f and f["kind"] == "addsub" and f["step"] == "code":
-            f.update(code="", step="confirm"); return await preview(u, f)
+            f["code"] = ""; return await after_code(u, f)
         return
     if k == "asl":
-        chunk, nav = paginate(await run(lst, "sub", None, True), int(a[1]), "asl")
+        cats = await run(lst, "cat", None, True)
+        counts = await run(cat_counts, True)
+        rows = [[B(("🙈 " if x["hidden"] else "") + f"{x['name']} ({counts.get(x['id'], 0)})",
+                   callback_data=f"cs:{x['id']}:0")] for x in cats]
+        rows.append([B(f"📦 غير مصنف ({counts.get(0, 0)})", callback_data="cs:0:0")])
+        rows.append([B("📋 كل المقررات", callback_data="asa:0")])
+        return await show(u, "📚 إدارة المواد — اختر التصنيف:", rows + [BACK_ADM])
+    if k == "asa":
+        chunk, nav = paginate(await run(lst, "sub", None, True), int(a[1]), "asa")
         rows = [[B(("🙈 " if s["hidden"] else "") + label(s), callback_data=f"m:sub:{s['id']}")] for s in chunk]
-        return await show(u, "📚 إدارة المواد:", rows + nav + [BACK_ADM])
+        return await show(u, "📋 كل المقررات:", rows + nav + [[B("🔙 رجوع", callback_data="asl:0")], BACK_ADM])
+    if k == "cs":
+        cid, page = int(a[1]), int(a[2])
+        title = "غير مصنف"
+        if cid:
+            cat = await run(get, "cat", cid)
+            if not cat: raise NotFound()
+            title = cat["name"]
+        chunk, nav = paginate(await run(lst_subs, cid or None, True), page, f"cs:{cid}")
+        rows = [[B(("🙈 " if s["hidden"] else "") + label(s), callback_data=f"m:sub:{s['id']}")] for s in chunk]
+        rows.append([B("➕ إضافة مقرر هنا", callback_data=f"addsub:{cid}")])
+        head = f"📚 مقررات التصنيف: {title}" + ("" if chunk else "\nلا توجد مقررات في هذا التصنيف.")
+        return await show(u, head, rows + nav + [[B("🔙 رجوع", callback_data="asl:0")], BACK_ADM])
+    if k == "cats":
+        cats = await run(lst, "cat", None, True)
+        counts = await run(cat_counts, True)
+        chunk, nav = paginate(cats, int(a[1]) if len(a) > 1 else 0, "cats")
+        rows = [[B(("🙈 " if x["hidden"] else "") + f"{x['name']} ({counts.get(x['id'], 0)})",
+                   callback_data=f"m:cat:{x['id']}")] for x in chunk]
+        rows.append([B("➕ إضافة تصنيف", callback_data="addcat")])
+        return await show(u, "🗂 إدارة التصنيفات:", rows + nav + [BACK_ADM])
+    if k == "addcat":
+        ud["flow"] = {"kind": "addcat", "step": "name"}
+        return await show(u, "أرسل اسم التصنيف:", [CANCEL])
+    if k == "mc":
+        sub = await run(get, "sub", a[1])
+        if not sub: raise NotFound()
+        cats = await run(lst, "cat", None, True)
+        rows = [[B(("🙈 " if x["hidden"] else "") + x["name"] + (" ✅" if x["id"] == sub.get("category_id") else ""),
+                   callback_data=f"mk:{sub['id']}:{x['id']}")] for x in cats]
+        rows.append([B("📦 بدون تصنيف", callback_data=f"mk:{sub['id']}:0")])
+        rows.append([B("🔙 رجوع", callback_data=f"m:sub:{sub['id']}")])
+        return await show(u, f"🗂 اختر التصنيف الجديد للمقرر:\n{label(sub)}", rows)
+    if k == "mk":
+        await run(set_category, a[1], a[2]); return await manage(u, "sub", a[1])
+    if k == "fc":
+        f = ud.get("flow")
+        if f and f["kind"] == "addsub" and f["step"] == "cat":
+            cid = int(a[1])
+            if cid and not await run(get, "cat", cid): raise NotFound()
+            f.update(cat=cid or None, step="confirm")
+            return await preview(u, f)
+        return
     if k == "addsec": return await pick_subject(u, "as")
     if k == "secs": return await pick_subject(u, "ps")
     if k == "addfile": return await pick_subject(u, "af")
@@ -601,6 +820,8 @@ async def route(u, c):
         await run(move, a[1], a[2], a[3]); return await manage(u, a[1], a[2])
     if k == "dl":
         if not await run(get, a[1], a[2]): raise NotFound()
+        if a[1] == "cat" and await run(cat_subject_count, a[2]):
+            return await cat_not_empty(u, a[2])
         ns, nf = await run(dependents, a[1], a[2])
         extra = ""
         if a[1] == "sub": extra = f"\nسيُحذف معها {ns} قسم و{nf} ملف/رابط."
@@ -609,7 +830,10 @@ async def route(u, c):
                           [[B("✅ نعم، احذف", callback_data=f"dly:{a[1]}:{a[2]}"),
                             B("❌ لا", callback_data=f"m:{a[1]}:{a[2]}")]])
     if k == "dly":
-        r = await run(delete_row, a[1], a[2])
+        try:
+            r = await run(delete_row, a[1], a[2])
+        except CatNotEmpty:
+            return await cat_not_empty(u, a[2])
         dest = back_cb(a[1], r) if r else "adm"
         return await show(u, "🗑 تم الحذف.", [[B("🔙 رجوع", callback_data=dest)]])
     if k == "ok": return await confirm(u, c)

@@ -1,3 +1,0 @@
-python-telegram-bot==21.6
-supabase>=2.5
-python-dotenv>=1.0

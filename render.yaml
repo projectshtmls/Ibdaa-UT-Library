@@ -1,0 +1,24 @@
+# Render Blueprint — اختياري. يمكنك بدلاً منه إنشاء Web Service يدوياً (انظر README.md).
+services:
+  - type: web
+    name: ibdaa-ut-library
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: BOT_TOKEN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: SUPPORT_USERNAME
+        sync: false
+      - key: REQUIRED_CHANNEL
+        value: "@TU_Tabuk"
